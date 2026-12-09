@@ -303,8 +303,9 @@ textarea.notes{width:100%;min-height:50vh;border:1px solid var(--line);border-ra
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, setDoc, deleteDoc, getDoc, onSnapshot, collection, increment } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig } from './config.js';
+import { buildEpub, buildDocx, printHTML, fileName, TRIMS } from './export.js';
 
-const VERSION = "9";
+const VERSION = "10";
 /* ---------- logic ---------- */
 // The six rooms of the app. A novel is a "novel" item in the novels room; its chapters are "chapter" items.
 const ROOMS = [
@@ -1316,8 +1317,58 @@ A.novelMenu = b => {
     <input type="text" id="nvTitle" value="${esc(n.title)}" placeholder="عنوان الرواية">
     <input type="number" id="nvGoal" inputmode="numeric" value="${n.goal || ''}" placeholder="هدف الكلمات، اختياري">
     <div class="srow"><button class="go blue" data-act="novelSave" data-id="${n.id}">احفظ</button></div>
-    <button class="list-btn danger" data-act="delNovel" data-id="${n.id}" style="margin-top:8px">🗑️ احذف الرواية</button>`);
+    <button class="list-btn" data-act="exportNovel" data-id="${n.id}" style="margin-top:8px">📤 صدّرها للنشر (Kindle، Word، PDF)</button>
+    <button class="list-btn danger" data-act="delNovel" data-id="${n.id}">🗑️ احذف الرواية</button>`);
 };
+// تصدير: the novel with all its chapters, in their order, as a file to publish. The author's name is kept on the novel.
+A.exportNovel = b => {
+  const n = DB.texts[b.dataset.id], chs = novelChapters(DB.texts, n.id).filter(c => (c.body || '').trim() || (c.title || '').trim());
+  const trim = n.trim || '6x9';
+  openSheet(`<h3>📤 ${esc(n.title)}</h3><div class="s">${fmtN(chs.length)} ${chs.length === 1 ? 'فصل' : 'فصول'} · ${fmtN(novelWords(DB.texts, n.id))} كلمة. الفصول بترتيبها، وكل فصل بصفحة جديدة، ومعهم صفحة عنوان وصفحة حقوق وفهرس.</div>
+    <input type="text" id="exAuthor" value="${esc(n.author || settings().name || '')}" placeholder="اسم المؤلف مثل ما بدك يطلع عالكتاب">
+    ${chs.length ? `<button class="list-btn" data-act="exportGo" data-f="epub" data-id="${n.id}">📱 <span><b>EPUB</b> · كتاب إلكتروني<br><small class="muted">أمازون Kindle، Apple Books، Google Play Books، Kobo</small></span></button>
+    <button class="list-btn" data-act="exportGo" data-f="docx" data-id="${n.id}">📝 <span><b>Word</b> · ملف DOCX<br><small class="muted">Kindle كمان، والمحررين، ودور النشر</small></span></button>
+    <div class="row" style="margin-top:10px"><label>حجم صفحة الورقي</label><div class="opts">${Object.entries(TRIMS).map(([k, v]) => `<button class="${trim === k ? 'on' : ''}" data-act="exportTrim" data-id="${n.id}" data-v="${k}">${v[2]}</button>`).join('')}</div></div>
+    <button class="list-btn" data-act="exportGo" data-f="pdf" data-id="${n.id}">🖨️ <span><b>PDF</b> للطباعة<br><small class="muted">للمطابع ومنصات الكتاب الورقي. بتفتح صفحة، واختار منها «حفظ كـ PDF»</small></span></button>
+    <div class="muted" style="margin-top:10px;line-height:1.8;font-size:13px">أمازون KDP بيقبل العربي للكتاب الإلكتروني بس، مش للورقي. فلـKindle ارفع EPUB أو Word، والـPDF خليه للطباعة.</div>`
+    : '<div class="empty">لسا ما في فصول مكتوبة بهالرواية.</div>'}`);
+};
+A.exportTrim = b => {
+  const n = DB.texts[b.dataset.id], author = $('exAuthor').value;
+  store.putText({ ...n, trim: b.dataset.v, updated: Date.now(), dev: DEV });
+  A.exportNovel(b); $('exAuthor').value = author;
+};
+A.exportGo = b => {
+  const n = DB.texts[b.dataset.id], author = $('exAuthor').value.trim();
+  if (author !== (n.author || '')) store.putText({ ...n, author, updated: Date.now(), dev: DEV });
+  const book = { title: n.title, author, year: new Date().getFullYear(),
+    chapters: novelChapters(DB.texts, n.id).filter(c => (c.body || '').trim() || (c.title || '').trim()).map(c => ({ title: c.title, body: c.body })) };
+  const f = b.dataset.f;
+  if (f === 'pdf') {
+    const w = window.open('', '_blank');
+    if (!w) { toast('المتصفح منع الصفحة. اسمحله يفتح نوافذ وجرب كمان مرة'); return; }
+    w.document.open(); w.document.write(printHTML(book, n.trim || '6x9')); w.document.close();
+    return;
+  }
+  const data = f === 'epub' ? buildEpub(book) : buildDocx(book);
+  const type = f === 'epub' ? 'application/epub+zip' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  saveFile(new File([data], fileName(n.title, f), { type }));
+};
+// On a phone the share sheet saves it to Files or sends it on; on a computer it downloads.
+function saveFile(file) {
+  const phone = window.matchMedia && matchMedia('(pointer:coarse)').matches;
+  if (phone && navigator.canShare && navigator.canShare({ files: [file] })) {
+    navigator.share({ files: [file], title: file.name }).catch(e => { if (e && e.name !== 'AbortError') download(file); });
+    return;
+  }
+  download(file);
+}
+function download(file) {
+  const url = URL.createObjectURL(file), a = document.createElement('a');
+  a.href = url; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  toast('نزل الملف: ' + file.name);
+}
 A.delNovel = b => {
   if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = 'اكبس كمان مرة للتأكيد (الفصول بتروح معها للمحذوفات)'; return; }
   const n = DB.texts[b.dataset.id]; store.putText({ ...n, deleted: true, deletedAt: Date.now() });
